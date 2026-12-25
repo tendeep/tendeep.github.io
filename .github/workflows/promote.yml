@@ -82,7 +82,7 @@ jobs:
           git -C /tmp/testsrc checkout --quiet "$TEST_SHA"
           TAG=$(git -C /tmp/testsrc tag --points-at "$TEST_SHA" | grep '^build-' | sort | tail -n1 || true)
           rsync -a --delete \
-            --exclude='.git' --exclude='generate.py' --exclude='site-data' \
+            --exclude='.git' --exclude='generate.py' --exclude='site-data' --exclude='site-data-women' \
             --exclude='.github' --exclude='CNAME' --exclude='PROMOTED_FROM' \
             /tmp/testsrc/ ./
           {
