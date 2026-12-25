@@ -1,0 +1,106 @@
+name: Promote from test
+
+# Automatic promotion (Bill's design): when the tendeep/test CI has
+# passed on test's current main, copy the built site here. No manual
+# promotion step. This repo's CNAME is never touched by the sync.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: promote
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check test CI gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.request
+
+          def api(url):
+              headers = {"Accept": "application/vnd.github+json"}
+              tok = os.environ.get("GH_TOKEN")
+              if tok:
+                  headers["Authorization"] = f"Bearer {tok}"
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req) as r:
+                      return json.load(r)
+              except Exception:
+                  # Public repo: retry unauthenticated.
+                  req = urllib.request.Request(
+                      url, headers={"Accept": "application/vnd.github+json"})
+                  with urllib.request.urlopen(req) as r:
+                      return json.load(r)
+
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+          runs = api("https://api.github.com/repos/tendeep/test/actions/"
+                     "workflows/ci.yml/runs?branch=main&status=completed"
+                     "&per_page=1")
+          wr = runs.get("workflow_runs") or []
+          if not wr or wr[0].get("conclusion") != "success":
+              print("Latest completed test CI run is not a success; "
+                    "nothing to promote.")
+              out.write("promote=false\n")
+              out.close()
+              raise SystemExit(0)
+          sha = wr[0]["head_sha"]
+          main = api("https://api.github.com/repos/tendeep/test/branches/main")
+          if main["commit"]["sha"] != sha:
+              print("Test main has moved past the CI-passed commit; "
+                    "waiting for its run.")
+              out.write("promote=false\n")
+              out.close()
+              raise SystemExit(0)
+          out.write("promote=true\n")
+          out.write(f"sha={sha}\n")
+          out.close()
+          print(f"Gate passed for test commit {sha}")
+          PYEOF
+
+      - name: Promote test site to production
+        if: steps.gate.outputs.promote == 'true'
+        env:
+          TEST_SHA: ${{ steps.gate.outputs.sha }}
+        run: |
+          if [ -f PROMOTED_FROM ] && [ "$(head -n1 PROMOTED_FROM)" = "$TEST_SHA" ]; then
+            echo "Already promoted $TEST_SHA; nothing to do."
+            exit 0
+          fi
+          git clone --quiet https://github.com/tendeep/test.git /tmp/testsrc
+          git -C /tmp/testsrc checkout --quiet "$TEST_SHA"
+          TAG=$(git -C /tmp/testsrc tag --points-at "$TEST_SHA" | grep '^build-' | sort | tail -n1 || true)
+          rsync -a --delete \
+            --exclude='.git' --exclude='generate.py' --exclude='site-data' \
+            --exclude='.github' --exclude='CNAME' --exclude='PROMOTED_FROM' \
+            /tmp/testsrc/ ./
+          {
+            echo "$TEST_SHA"
+            echo "tag: ${TAG:-none}"
+            echo "promoted_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > PROMOTED_FROM
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to promote."
+            exit 0
+          fi
+          git commit -q -m "Promote Ten Deep ${TAG:-$TEST_SHA} (CI passed)"
+          git push origin main
+          if [ -n "$TAG" ] && ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
+          echo "Promoted $TEST_SHA (${TAG:-no tag})"
